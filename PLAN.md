@@ -17,6 +17,10 @@
 | SO de desarrollo | Windows + WSL2 (el repo vive **dentro** de WSL2, no en `C:\`) |
 | Proveedor LLM inicial | Claude (Anthropic). API key del lado servidor, **nunca** del frontend |
 | Flujo git | ramas + pull requests; `main` siempre desplegable |
+| Audiencia del endpoint REST | **Público** — visitantes anónimos incluidos. Nonce de WP válido para invitados vía cookie de sesión |
+| Rate limiting | **Propio en el plugin**: cuotas configurables (msg/min y msg/día) por IP y/o sesión. Persistencia en transients, UI en página de ajustes |
+| Cliente HTTP / Composer | **Sin Composer**. Llamadas a Anthropic vía `wp_remote_post` (HTTP API de WordPress). Composer sí permitido más adelante solo para herramientas de dev (PHPUnit/PHPCS), nunca en runtime |
+| Ubicación de la API key | **Híbrida**: si `define('CBWF_API_KEY', '...')` existe en `wp-config.php`, prima sobre todo. Si no, fallback a `cbwf_settings['api_key']` editable en la UI. La UI debe detectar la constante y deshabilitar el campo con un aviso |
 
 **Nota sobre la API key:** durante el desarrollo aún **no hay** key de Anthropic. El carril Backend debe incluir un proveedor *mock* para poder construir y probar el bucle de conversación sin gastar créditos ni depender de la key real.
 
@@ -125,6 +129,8 @@ chatbot-wf/
 - **Response body (JSON) caso OK:** forma exacta. Debe contemplar **desde ya** la futura existencia de tool calling sin romper compatibilidad (p. ej. un campo `type`/`finish_reason` que hoy siempre vale "message" pero deja sitio a "tool_use" mañana).
 - **Response body caso error:** forma exacta y estable (p. ej. `{ code, message }`), y qué códigos HTTP se usan (400 validación, 401/403 nonce, 429 rate del proveedor, 500/502 fallo LLM, 504 timeout).
 - **Ejemplos completos** de request y response (OK y error) que el Carril B usará para construir su **mock** y el Carril A usará como especificación a implementar.
+- **Audiencia (decisión C1):** el endpoint es **público**. El contrato debe documentar cómo el frontend obtiene el nonce para visitantes anónimos (cookie de invitado WP) y la diferencia con peticiones de usuario logueado.
+- **Rate limit propio (decisión C2):** el contrato debe definir un código de error distinto del 429 del proveedor — por ejemplo `code: "rate_limited_local"` con HTTP 429 y cabeceras `Retry-After` y `X-RateLimit-Remaining`. El cliente debe poder distinguir "tú vas demasiado rápido" de "Anthropic está saturado".
 
 **Criterios de aceptación:**
 - Ambos desarrolladores leen el contrato y pueden empezar su carril sin más preguntas al otro.
@@ -151,6 +157,8 @@ chatbot-wf/
 - Validación y saneado del request body conforme al contrato.
 - Un "motor de conversación" que implemente el bucle (estructura iterativa con condición de salida), llamando a la capa de proveedor (Fase A2) y devolviendo la respuesta con la forma del contrato.
 - Respuestas de error con la forma y códigos del contrato.
+- **`permission_callback` (decisión C1):** valida nonce **sin** requerir login. No usar `is_user_logged_in()`. El nonce debe verificarse con la acción correcta y la cabecera estándar (`X-WP-Nonce`).
+- **Gate de rate limit (decisión C2):** antes de entrar al bucle del motor, comprobar cuotas (msg/min y msg/día) contra transients indexados por IP y/o sesión. Si se exceden, responder con el error `rate_limited_local` del contrato (no llegar a contactar a Anthropic). Los valores de cuota vienen de `cbwf_settings` (campos definidos en B1).
 
 **Criterios de aceptación:**
 - `POST` al endpoint con un body válido devuelve una respuesta con la forma del contrato (usando el proveedor mock de A2).
@@ -171,6 +179,8 @@ chatbot-wf/
 - `MockProvider`: devuelve respuestas deterministas/canned conforme a la forma normalizada; permite simular también un caso de error y un caso "tool_use" futuro.
 - `ClaudeProvider`: implementación real contra la API de Messages de Anthropic, traduciendo entre el formato de Anthropic y la forma normalizada. Lee modelo, temperatura y máx. tokens de la config.
 - Un punto único de selección de proveedor (factory/config) para alternar mock/Claude.
+- **Cliente HTTP (decisión C3):** `ClaudeProvider` llama a la API de Anthropic con `wp_remote_post` (HTTP API de WordPress). **No** se introduce el SDK PHP de Anthropic ni Composer en runtime. Composer sí permitido más adelante para herramientas dev (PHPUnit/PHPCS).
+- **Resolución de la API key (decisión C4):** la factory del proveedor lee la key en este orden estricto: (1) constante `CBWF_API_KEY` definida en `wp-config.php`; (2) si no existe, `cbwf_settings['api_key']`. La constante siempre prima sobre el setting cuando ambas están presentes. Exponer un helper interno `cbwf_get_api_key()` para no duplicar la lógica.
 
 **Criterios de aceptación:**
 - El motor funciona end-to-end con `MockProvider` sin ninguna key.
@@ -222,6 +232,8 @@ chatbot-wf/
 - `sanitize_callback` que sanea y valida cada campo; valores fuera de rango se corrigen o rechazan con aviso.
 - Todo persistido bajo una única opción `cbwf_settings` (array).
 - **Punto de integración anotado (no implementado aquí):** el backend (Carril A) leerá estos valores. El contrato implícito es "el array `cbwf_settings` contiene estas claves con estos tipos" — anótalo en `docs/API-CONTRACT.md` o un `docs/SETTINGS-SHAPE.md` para que el Carril A sepa qué leer.
+- **Cuotas de rate limit (decisión C2):** añadir campos `rate_limit_per_minute` (entero, default 10) y `rate_limit_per_day` (entero, default 200) en la sección de ajustes, con validación de rangos. Documentar su forma en `docs/SETTINGS-SHAPE.md`.
+- **Campo API key con detección de constante (decisión C4):** al renderizar el campo, comprobar `defined('CBWF_API_KEY')`. Si está definida: input deshabilitado, valor enmascarado fijo, mensaje "Configurada vía `wp-config.php` — para cambiarla, edita ese archivo". Si no: input normal enmascarado (no re-mostrar en claro), guardando en `cbwf_settings['api_key']`.
 
 **Criterios de aceptación:**
 - La página guarda y recarga los valores correctamente.
